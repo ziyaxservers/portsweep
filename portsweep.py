@@ -15,6 +15,8 @@ import sys
 import time
 from dataclasses import asdict, dataclass, field
 
+__version__ = "1.1.0"
+
 TOP_PORTS = [
     21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 465, 587, 993,
     995, 1433, 1521, 1723, 2049, 2375, 3000, 3306, 3389, 5000, 5432, 5900,
@@ -67,19 +69,59 @@ def parse_ports(spec: str) -> list[int]:
     return sorted(ports)
 
 
-def expand_targets(targets: list[str], limit: int = 1024) -> list[str]:
+def read_targets_file(path: str) -> list[str]:
+    """Read targets from a file, one per line. Blank lines and '#' comments are ignored."""
+    targets: list[str] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if line:
+                targets.append(line)
+    return targets
+
+
+def expand_targets(targets: list[str], limit: int = 1024,
+                   exclude: list[str] | None = None) -> list[str]:
+    excluded = _exclude_nets(exclude or [])
+    seen: set[str] = set()
     out: list[str] = []
     for t in targets:
         try:
             net = ipaddress.ip_network(t, strict=False)
         except ValueError:
-            out.append(t)
+            if t not in seen and not _is_excluded(t, excluded):
+                seen.add(t)
+                out.append(t)
             continue
         if net.num_addresses > limit:
             raise ValueError(f"{t} has {net.num_addresses} addresses (limit {limit}, raise with --max-hosts)")
         hosts = list(net.hosts()) or [net.network_address]
-        out.extend(str(h) for h in hosts)
+        for h in hosts:
+            s = str(h)
+            if s not in seen and not _is_excluded(h, excluded):
+                seen.add(s)
+                out.append(s)
     return out
+
+
+def _exclude_nets(specs: list[str]) -> list[ipaddress._BaseNetwork]:
+    nets = []
+    for spec in specs:
+        try:
+            nets.append(ipaddress.ip_network(spec, strict=False))
+        except ValueError:
+            raise ValueError(f"invalid --exclude value: {spec}")
+    return nets
+
+
+def _is_excluded(host, excluded: list) -> bool:
+    if not excluded:
+        return False
+    try:
+        addr = ipaddress.ip_address(str(host))
+    except ValueError:
+        return False  # hostnames can't be matched against CIDRs
+    return any(addr in net for net in excluded)
 
 
 async def probe(ip: str, port: int, timeout: float, grab: bool, sem: asyncio.Semaphore) -> dict | None:
@@ -151,7 +193,10 @@ def nmap_hint(r: HostResult) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Fast asyncio TCP port scanner.")
-    ap.add_argument("targets", nargs="+", help="hostnames, IPs or CIDR ranges")
+    ap.add_argument("targets", nargs="*", help="hostnames, IPs or CIDR ranges")
+    ap.add_argument("-iL", "--targets-file", help="read targets from a file, one per line (# comments ok)")
+    ap.add_argument("--exclude", action="append", default=[], metavar="CIDR",
+                    help="IP/CIDR to skip; repeatable")
     ap.add_argument("-p", "--ports", default="top", help="'top', 'all', or list like 22,80,8000-8100 (default: top)")
     ap.add_argument("-c", "--concurrency", type=int, default=500, help="simultaneous connections (default 500)")
     ap.add_argument("-t", "--timeout", type=float, default=0.8, help="connect timeout in seconds (default 0.8)")
@@ -160,11 +205,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--nmap", action="store_true", help="print a suggested nmap follow-up command")
     ap.add_argument("--max-hosts", type=int, default=1024, help="cap on hosts expanded from a CIDR")
     ap.add_argument("-q", "--quiet", action="store_true", help="only print the summary")
+    ap.add_argument("-V", "--version", action="version", version=f"portsweep {__version__}")
     args = ap.parse_args(argv)
+
+    targets = list(args.targets)
+    if args.targets_file:
+        try:
+            targets.extend(read_targets_file(args.targets_file))
+        except OSError as e:
+            ap.error(f"cannot read targets file: {e}")
+    if not targets:
+        ap.error("no targets given (pass them as arguments or with -iL/--targets-file)")
 
     try:
         ports = parse_ports(args.ports)
-        hosts = expand_targets(args.targets, args.max_hosts)
+        hosts = expand_targets(targets, args.max_hosts, args.exclude)
     except ValueError as e:
         ap.error(str(e))
 
