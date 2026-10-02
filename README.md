@@ -6,7 +6,8 @@ Fast asyncio TCP port scanner with banner grabbing.
 
 - asyncio connection scanning with a concurrency cap
 - service hints + banner grabbing (HTTP/Redis probes)
-- CIDR expansion, JSON/CSV output, nmap follow-up command
+- CIDR expansion with de-duplication and `--exclude` ranges
+- targets from a file (`-iL`), JSON/CSV output, nmap follow-up command
 
 ## Usage
 
@@ -14,6 +15,8 @@ Fast asyncio TCP port scanner with banner grabbing.
     python portsweep.py scanme.nmap.org
     python portsweep.py 10.0.0.0/24 -p top --nmap
     python portsweep.py host -p 1-1000 -o out.json
+    python portsweep.py 10.0.0.0/24 --exclude 10.0.0.1 --exclude 10.0.0.128/25
+    python portsweep.py -iL targets.txt -p top
 ```
 
 Run `python portsweep.py -h` for all options.
@@ -21,6 +24,15 @@ Run `python portsweep.py -h` for all options.
 ## Requirements
 
 Python 3.9+ and the standard library only (no third-party packages).
+Running the tests needs `pytest` (`pip install pytest`).
+
+## Tests
+
+```
+    python -m pytest -q
+```
+
+CI runs the suite on Python 3.9, 3.11 and 3.13 on every push and pull request.
 
 ## Scope / ethics
 
