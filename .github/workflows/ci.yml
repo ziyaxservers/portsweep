@@ -7,7 +7,9 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # ubuntu-22.04 still provides Python 3.9 from the tool cache; ubuntu-latest
+    # (now 24.04/26.04) does not.
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
