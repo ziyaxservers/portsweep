@@ -1,0 +1,37 @@
+# portsweep
+
+Fast asyncio TCP port scanner with banner grabbing.
+
+## Features
+
+- asyncio connection scanning with a concurrency cap
+- service hints + banner grabbing (HTTP/Redis probes)
+- CIDR expansion, JSON/CSV output, nmap follow-up command
+
+## Usage
+
+```
+    python portsweep.py scanme.nmap.org
+    python portsweep.py 10.0.0.0/24 -p top --nmap
+    python portsweep.py host -p 1-1000 -o out.json
+```
+
+Run `python portsweep.py -h` for all options.
+
+## Requirements
+
+Python 3.9+ and the standard library only (no third-party packages).
+
+## Scope / ethics
+
+This is a security tool. Only use it against systems you own or are explicitly
+authorised to test.
+
+## Credits & license
+
+An independent reimplementation inspired by [dievus/threader3000](https://github.com/dievus/threader3000) by The Mayor (Joe Helle),
+used under the MIT License. The original license text is kept in `LICENSE`.
+This reworked version is a substantial rewrite; significant new code is
+Copyright (c) 2026 and released under the same MIT License.
+
+> **Note.** The original marks its license inconsistently (an MIT LICENSE file, a GPLv3 header). portsweep shares no code with it — it is an independent asyncio reimplementation — and is released here under MIT.
