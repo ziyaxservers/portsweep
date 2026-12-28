@@ -15,7 +15,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass, field
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 TOP_PORTS = [
     21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 465, 587, 993,
@@ -120,8 +120,24 @@ def _is_excluded(host, excluded: list) -> bool:
     try:
         addr = ipaddress.ip_address(str(host))
     except ValueError:
-        return False  # hostnames can't be matched against CIDRs
-    return any(addr in net for net in excluded)
+        return False  # hostnames are checked once resolved, see main()
+    # ::ffff:10.0.0.1 reaches the same host as 10.0.0.1, so match it as IPv4 too.
+    forms = [addr, getattr(addr, "ipv4_mapped", None) or addr]
+    return any(a in net for a in forms for net in excluded)
+
+
+def resolve_host(host: str) -> str | None:
+    """Resolve a hostname or IP literal to one address, preferring IPv4.
+
+    Returns None if the name does not resolve.
+    """
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):  # UnicodeError: malformed names such as "a..b"
+        return None
+    infos = [i for i in infos if i[0] in (socket.AF_INET, socket.AF_INET6)]
+    infos.sort(key=lambda i: i[0] != socket.AF_INET)  # stable: keeps resolver order
+    return infos[0][4][0] if infos else None
 
 
 async def probe(ip: str, port: int, timeout: float, grab: bool, sem: asyncio.Semaphore) -> dict | None:
@@ -149,23 +165,19 @@ async def probe(ip: str, port: int, timeout: float, grab: bool, sem: asyncio.Sem
         return {"port": port, "service": service, "banner": banner}
 
 
-async def scan_host(host: str, ports: list[int], args) -> HostResult:
+async def scan_host(host: str, ip: str, ports: list[int], args) -> HostResult:
     start = time.perf_counter()
-    try:
-        ip = socket.gethostbyname(host)
-    except socket.gaierror:
-        print(f"[!] cannot resolve {host}", file=sys.stderr)
-        return HostResult(host, "")
     sem = asyncio.Semaphore(args.concurrency)
     tasks = [probe(ip, p, args.timeout, not args.no_banner, sem) for p in ports]
     result = HostResult(host, ip)
+    label = f"[{host}]" if ":" in host else host
     for coro in asyncio.as_completed(tasks):
         hit = await coro
         if hit:
             result.open_ports.append(hit)
             if not args.quiet:
                 extra = f"  {hit['banner']}" if hit["banner"] else ""
-                print(f"  {host}:{hit['port']:<5} open  {hit['service']}{extra}")
+                print(f"  {label}:{hit['port']:<5} open  {hit['service']}{extra}")
     result.open_ports.sort(key=lambda h: h["port"])
     result.elapsed = round(time.perf_counter() - start, 2)
     return result
@@ -188,7 +200,8 @@ def write_output(results: list[HostResult], path: str) -> None:
 
 def nmap_hint(r: HostResult) -> str:
     ports = ",".join(str(p["port"]) for p in r.open_ports)
-    return f"nmap -p{ports} -sV -sC -Pn -oA {r.ip} {r.ip}"
+    v6 = "-6 " if ":" in r.ip else ""
+    return f"nmap {v6}-p{ports} -sV -sC -Pn -oA {r.ip} {r.ip}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -196,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("targets", nargs="*", help="hostnames, IPs or CIDR ranges")
     ap.add_argument("-iL", "--targets-file", help="read targets from a file, one per line (# comments ok)")
     ap.add_argument("--exclude", action="append", default=[], metavar="CIDR",
-                    help="IP/CIDR to skip; repeatable")
+                    help="IP/CIDR to skip, including hostnames that resolve into it; repeatable")
     ap.add_argument("-p", "--ports", default="top", help="'top', 'all', or list like 22,80,8000-8100 (default: top)")
     ap.add_argument("-c", "--concurrency", type=int, default=500, help="simultaneous connections (default 500)")
     ap.add_argument("-t", "--timeout", type=float, default=0.8, help="connect timeout in seconds (default 0.8)")
@@ -220,13 +233,23 @@ def main(argv: list[str] | None = None) -> int:
     try:
         ports = parse_ports(args.ports)
         hosts = expand_targets(targets, args.max_hosts, args.exclude)
+        excluded = _exclude_nets(args.exclude)
     except ValueError as e:
         ap.error(str(e))
 
     print(f"[*] scanning {len(hosts)} host(s), {len(ports)} port(s) each")
     results = []
     for host in hosts:
-        r = asyncio.run(scan_host(host, ports, args))
+        ip = resolve_host(host)
+        if ip is None:
+            print(f"[!] cannot resolve {host}", file=sys.stderr)
+            r = HostResult(host, "")
+        elif _is_excluded(ip, excluded):
+            print(f"[!] skipping {host}: resolves to excluded address {ip}", file=sys.stderr)
+            continue
+        else:
+            # Scan the address that was checked; resolving again could differ.
+            r = asyncio.run(scan_host(host, ip, ports, args))
         results.append(r)
         print(f"[+] {host} ({r.ip or '?'}): {len(r.open_ports)} open in {r.elapsed}s")
         if args.nmap and r.open_ports:

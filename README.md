@@ -7,6 +7,8 @@ Fast asyncio TCP port scanner with banner grabbing.
 - asyncio connection scanning with a concurrency cap
 - service hints + banner grabbing (HTTP/Redis probes)
 - CIDR expansion with de-duplication and `--exclude` ranges
+- `--exclude` also applies to hostnames that resolve to an excluded address
+- IPv4 and IPv6 targets (hostnames with both are scanned over IPv4)
 - targets from a file (`-iL`), JSON/CSV output, nmap follow-up command
 
 ## Usage
@@ -17,6 +19,7 @@ Fast asyncio TCP port scanner with banner grabbing.
     python portsweep.py host -p 1-1000 -o out.json
     python portsweep.py 10.0.0.0/24 --exclude 10.0.0.1 --exclude 10.0.0.128/25
     python portsweep.py -iL targets.txt -p top
+    python portsweep.py 2001:db8::10 -p 22,443
 ```
 
 Run `python portsweep.py -h` for all options.

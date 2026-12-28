@@ -1,5 +1,6 @@
 import json
 import csv
+import socket
 
 import pytest
 
@@ -110,3 +111,72 @@ def test_nmap_hint_lists_ports():
     r.open_ports = [{"port": 22, "service": "ssh", "banner": ""},
                     {"port": 80, "service": "http", "banner": ""}]
     assert "-p22,80" in ps.nmap_hint(r)
+
+
+def test_nmap_hint_ipv6_uses_dash_6():
+    r = ps.HostResult("::1", "::1")
+    r.open_ports = [{"port": 22, "service": "ssh", "banner": ""}]
+    assert ps.nmap_hint(r).startswith("nmap -6 -p22 ")
+
+
+# --- resolution and exclusion ----------------------------------------------
+
+V4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))
+V6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::5", 0, 0, 0))
+
+
+def _fake_dns(monkeypatch, infos):
+    monkeypatch.setattr(ps.socket, "getaddrinfo", lambda *a, **k: list(infos))
+
+
+def test_resolve_host_prefers_ipv4(monkeypatch):
+    _fake_dns(monkeypatch, [V6, V4])
+    assert ps.resolve_host("dual.example") == "10.0.0.5"
+
+
+def test_resolve_host_falls_back_to_ipv6(monkeypatch):
+    _fake_dns(monkeypatch, [V6])
+    assert ps.resolve_host("v6only.example") == "2001:db8::5"
+
+
+@pytest.mark.parametrize("exc", [socket.gaierror("nope"), UnicodeError("bad label")])
+def test_resolve_host_failure_returns_none(monkeypatch, exc):
+    def fail(*a, **k):
+        raise exc
+    monkeypatch.setattr(ps.socket, "getaddrinfo", fail)
+    assert ps.resolve_host("bad.example") is None
+
+
+@pytest.mark.parametrize("exclude", ["10.0.0.0/24", "::ffff:10.0.0.0/120"])
+def test_exclude_matches_ipv4_mapped_ipv6(exclude):
+    assert ps.expand_targets(["::ffff:10.0.0.1"], exclude=[exclude]) == []
+
+
+def test_main_never_connects_to_hostname_resolving_to_excluded_ip(monkeypatch, capsys, tmp_path):
+    _fake_dns(monkeypatch, [V4])
+
+    async def no_connect(*a, **k):
+        raise AssertionError("connected to an excluded address")
+    monkeypatch.setattr(ps.asyncio, "open_connection", no_connect)
+    out = tmp_path / "out.json"
+    assert ps.main(["alias.example", "-p", "80", "--exclude", "10.0.0.0/24", "-o", str(out)]) == 0
+    assert "skipping alias.example" in capsys.readouterr().err
+    assert json.loads(out.read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize("family,addr,label", [
+    (socket.AF_INET, "127.0.0.1", "127.0.0.1"),
+    (socket.AF_INET6, "::1", "[::1]"),
+])
+def test_main_finds_open_port_on_loopback(family, addr, label, capsys):
+    try:
+        srv = socket.socket(family, socket.SOCK_STREAM)
+        srv.bind((addr, 0))
+    except OSError:
+        pytest.skip(f"{addr} not available")
+    with srv:
+        srv.listen()
+        port = srv.getsockname()[1]
+        assert ps.main([addr, "-p", str(port), "--no-banner"]) == 0
+    out = capsys.readouterr().out
+    assert f"{label}:{port}" in out and "1 open" in out
