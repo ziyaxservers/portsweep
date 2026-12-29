@@ -1,3 +1,4 @@
+import asyncio
 import json
 import csv
 import socket
@@ -180,3 +181,74 @@ def test_main_finds_open_port_on_loopback(family, addr, label, capsys):
         assert ps.main([addr, "-p", str(port), "--no-banner"]) == 0
     out = capsys.readouterr().out
     assert f"{label}:{port}" in out and "1 open" in out
+
+
+# --- scanning many hosts ---------------------------------------------------
+
+def test_hosts_share_one_concurrency_cap(monkeypatch, tmp_path):
+    active, peak, scanned = set(), [], []
+
+    async def fake_probe(ip, port, timeout, grab):
+        active.add((ip, port))
+        peak.append((len(active), len({a[0] for a in active})))
+        # Later hosts answer sooner, so they finish out of order.
+        await asyncio.sleep(0.02 / int(ip.rsplit(".", 1)[1]))
+        active.remove((ip, port))
+        scanned.append((ip, port))
+        return {"port": port, "service": "x", "banner": ""}
+    monkeypatch.setattr(ps, "probe", fake_probe)
+
+    out = tmp_path / "out.json"
+    assert ps.main(["10.0.0.0/29", "-p", "3,1,2", "-c", "7", "-q", "-o", str(out)]) == 0
+    hosts = [f"10.0.0.{i}" for i in range(1, 7)]
+    assert sorted(scanned) == [(h, p) for h in hosts for p in (1, 2, 3)]
+    assert max(n for n, _ in peak) == 7
+    assert max(h for _, h in peak) > 1  # more than one host in flight
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert [r["ip"] for r in data] == hosts
+    assert all([p["port"] for p in r["open_ports"]] == [1, 2, 3] for r in data)
+
+
+@pytest.mark.parametrize("argv", [["-c", "0"], ["-p", ","]])
+def test_main_rejects_scans_that_would_do_nothing(argv):
+    with pytest.raises(SystemExit) as e:
+        ps.main(["10.0.0.1", *argv])
+    assert e.value.code == 2
+
+
+# --- fit_concurrency -------------------------------------------------------
+
+class FakeResource:
+    RLIMIT_NOFILE = 7
+    RLIM_INFINITY = -1
+
+    def __init__(self, soft, hard, refuse=False):
+        self.limits, self.refuse = (soft, hard), refuse
+
+    def getrlimit(self, which):
+        return self.limits
+
+    def setrlimit(self, which, limits):
+        if self.refuse:
+            raise ValueError("not allowed")
+        self.limits = limits
+
+
+@pytest.mark.parametrize("res,expected,soft_after", [
+    (FakeResource(1024, 4096), 500, 1024),               # already enough
+    (FakeResource(-1, -1), 500, -1),                     # unlimited
+    (FakeResource(256, 4096), 500, 564),                 # soft limit raised
+    (FakeResource(256, -1), 500, 564),
+    (FakeResource(256, 300), 236, 300),                  # capped by hard limit
+    (FakeResource(256, -1, refuse=True), 192, 256),      # cannot raise
+    (FakeResource(32, 32), 1, 32),                       # never below one
+])
+def test_fit_concurrency(monkeypatch, res, expected, soft_after):
+    monkeypatch.setattr(ps, "resource", res)
+    assert ps.fit_concurrency(500) == expected
+    assert res.limits[0] == soft_after
+
+
+def test_fit_concurrency_without_resource_module(monkeypatch):
+    monkeypatch.setattr(ps, "resource", None)
+    assert ps.fit_concurrency(500) == 500

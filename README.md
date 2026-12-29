@@ -4,7 +4,10 @@ Fast asyncio TCP port scanner with banner grabbing.
 
 ## Features
 
-- asyncio connection scanning with a concurrency cap
+- asyncio connection scanning, many hosts at once, with one connection cap
+  (`-c`) shared by the whole scan
+- keeps within the open file limit, so ports are not missed on systems with a
+  low `ulimit -n`
 - service hints + banner grabbing (HTTP/Redis probes)
 - CIDR expansion with de-duplication and `--exclude` ranges
 - `--exclude` also applies to hostnames that resolve to an excluded address

@@ -15,7 +15,12 @@ import sys
 import time
 from dataclasses import asdict, dataclass, field
 
-__version__ = "1.2.0"
+try:
+    import resource
+except ImportError:  # not available on Windows
+    resource = None
+
+__version__ = "1.3.0"
 
 TOP_PORTS = [
     21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 465, 587, 993,
@@ -38,6 +43,10 @@ SERVICE_HINTS = {
 # Services that stay silent until spoken to: send a nudge to get a banner.
 PROBES = {"http": b"HEAD / HTTP/1.0\r\n\r\n", "http-alt": b"HEAD / HTTP/1.0\r\n\r\n",
           "http-proxy": b"HEAD / HTTP/1.0\r\n\r\n", "redis": b"PING\r\n"}
+
+
+# File descriptors kept free for stdio, the event loop, output files, etc.
+FD_RESERVE = 64
 
 
 @dataclass
@@ -140,47 +149,80 @@ def resolve_host(host: str) -> str | None:
     return infos[0][4][0] if infos else None
 
 
-async def probe(ip: str, port: int, timeout: float, grab: bool, sem: asyncio.Semaphore) -> dict | None:
-    async with sem:
+def fit_concurrency(wanted: int) -> int:
+    """Return how many connections can be open at once, up to `wanted`.
+
+    Running out of file descriptors makes connects fail, which would look just
+    like closed ports. Raise the soft limit if possible, otherwise scan slower.
+    """
+    if resource is None:
+        return wanted
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    need = wanted + FD_RESERVE
+    if soft == resource.RLIM_INFINITY or soft >= need:
+        return wanted
+    target = need if hard == resource.RLIM_INFINITY else min(need, hard)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        soft = target
+    except (OSError, ValueError):
+        pass  # keep the current limit
+    return max(1, min(wanted, soft - FD_RESERVE))
+
+
+async def probe(ip: str, port: int, timeout: float, grab: bool) -> dict | None:
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
+    except (OSError, asyncio.TimeoutError):
+        return None
+    service = SERVICE_HINTS.get(port, "unknown")
+    banner = ""
+    if grab:
         try:
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
-        except (OSError, asyncio.TimeoutError):
-            return None
-        service = SERVICE_HINTS.get(port, "unknown")
-        banner = ""
-        if grab:
-            try:
-                if service in PROBES:
-                    writer.write(PROBES[service])
-                    await writer.drain()
-                data = await asyncio.wait_for(reader.read(256), timeout)
-                banner = data.decode("utf-8", "replace").strip().splitlines()[0][:120] if data else ""
-            except (OSError, asyncio.TimeoutError, IndexError):
-                pass
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except OSError:
+            if service in PROBES:
+                writer.write(PROBES[service])
+                await writer.drain()
+            data = await asyncio.wait_for(reader.read(256), timeout)
+            banner = data.decode("utf-8", "replace").strip().splitlines()[0][:120] if data else ""
+        except (OSError, asyncio.TimeoutError, IndexError):
             pass
-        return {"port": port, "service": service, "banner": banner}
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except OSError:
+        pass
+    return {"port": port, "service": service, "banner": banner}
 
 
-async def scan_host(host: str, ip: str, ports: list[int], args) -> HostResult:
-    start = time.perf_counter()
-    sem = asyncio.Semaphore(args.concurrency)
-    tasks = [probe(ip, p, args.timeout, not args.no_banner, sem) for p in ports]
-    result = HostResult(host, ip)
-    label = f"[{host}]" if ":" in host else host
-    for coro in asyncio.as_completed(tasks):
-        hit = await coro
-        if hit:
-            result.open_ports.append(hit)
-            if not args.quiet:
-                extra = f"  {hit['banner']}" if hit["banner"] else ""
-                print(f"  {label}:{hit['port']:<5} open  {hit['service']}{extra}")
-    result.open_ports.sort(key=lambda h: h["port"])
-    result.elapsed = round(time.perf_counter() - start, 2)
-    return result
+async def scan_hosts(results: list[HostResult], ports: list[int], args, on_done) -> None:
+    """Scan every host, sharing args.concurrency connections between them.
+
+    Fills in each HostResult and calls on_done(result) as each host finishes.
+    """
+    # Workers pull from a lazy iterator, so memory use does not grow with
+    # hosts * ports (a /22 with -p all is 67 million probes).
+    jobs = ((r, p) for r in results for p in ports)
+    remaining = {id(r): len(ports) for r in results}
+    started: dict[int, float] = {}
+
+    async def worker() -> None:
+        for r, port in jobs:
+            started.setdefault(id(r), time.perf_counter())
+            hit = await probe(r.ip, port, args.timeout, not args.no_banner)
+            if hit:
+                r.open_ports.append(hit)
+                if not args.quiet:
+                    label = f"[{r.host}]" if ":" in r.host else r.host
+                    extra = f"  {hit['banner']}" if hit["banner"] else ""
+                    print(f"  {label}:{hit['port']:<5} open  {hit['service']}{extra}")
+            remaining[id(r)] -= 1
+            if not remaining[id(r)]:
+                r.open_ports.sort(key=lambda h: h["port"])
+                r.elapsed = round(time.perf_counter() - started[id(r)], 2)
+                on_done(r)
+
+    workers = min(args.concurrency, len(results) * len(ports))
+    await asyncio.gather(*(worker() for _ in range(workers)))
 
 
 def write_output(results: list[HostResult], path: str) -> None:
@@ -211,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--exclude", action="append", default=[], metavar="CIDR",
                     help="IP/CIDR to skip, including hostnames that resolve into it; repeatable")
     ap.add_argument("-p", "--ports", default="top", help="'top', 'all', or list like 22,80,8000-8100 (default: top)")
-    ap.add_argument("-c", "--concurrency", type=int, default=500, help="simultaneous connections (default 500)")
+    ap.add_argument("-c", "--concurrency", type=int, default=500, help="simultaneous connections across all hosts (default 500)")
     ap.add_argument("-t", "--timeout", type=float, default=0.8, help="connect timeout in seconds (default 0.8)")
     ap.add_argument("-o", "--output", help="write results to .json or .csv")
     ap.add_argument("--no-banner", action="store_true", help="skip banner grabbing")
@@ -220,6 +262,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-q", "--quiet", action="store_true", help="only print the summary")
     ap.add_argument("-V", "--version", action="version", version=f"portsweep {__version__}")
     args = ap.parse_args(argv)
+
+    if args.concurrency < 1:
+        ap.error("--concurrency must be at least 1")
 
     targets = list(args.targets)
     if args.targets_file:
@@ -236,24 +281,34 @@ def main(argv: list[str] | None = None) -> int:
         excluded = _exclude_nets(args.exclude)
     except ValueError as e:
         ap.error(str(e))
+    if not ports:
+        ap.error("no ports given")
+
+    usable = fit_concurrency(args.concurrency)
+    if usable < args.concurrency:
+        print(f"[!] open file limit allows only {usable} simultaneous connections "
+              f"(wanted {args.concurrency}); raise it with 'ulimit -n'", file=sys.stderr)
+        args.concurrency = usable
+
+    def report(r: HostResult) -> None:
+        print(f"[+] {r.host} ({r.ip or '?'}): {len(r.open_ports)} open in {r.elapsed}s")
+        if args.nmap and r.open_ports:
+            print(f"    {nmap_hint(r)}")
 
     print(f"[*] scanning {len(hosts)} host(s), {len(ports)} port(s) each")
-    results = []
+    results = []  # in target order, whatever order the hosts finish in
     for host in hosts:
         ip = resolve_host(host)
         if ip is None:
             print(f"[!] cannot resolve {host}", file=sys.stderr)
-            r = HostResult(host, "")
+            results.append(HostResult(host, ""))
+            report(results[-1])
         elif _is_excluded(ip, excluded):
             print(f"[!] skipping {host}: resolves to excluded address {ip}", file=sys.stderr)
-            continue
         else:
             # Scan the address that was checked; resolving again could differ.
-            r = asyncio.run(scan_host(host, ip, ports, args))
-        results.append(r)
-        print(f"[+] {host} ({r.ip or '?'}): {len(r.open_ports)} open in {r.elapsed}s")
-        if args.nmap and r.open_ports:
-            print(f"    {nmap_hint(r)}")
+            results.append(HostResult(host, ip))
+    asyncio.run(scan_hosts([r for r in results if r.ip], ports, args, report))
     if args.output:
         write_output(results, args.output)
         print(f"[*] results written to {args.output}")
