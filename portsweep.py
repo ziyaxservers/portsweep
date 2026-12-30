@@ -20,7 +20,7 @@ try:
 except ImportError:  # not available on Windows
     resource = None
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 TOP_PORTS = [
     21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 465, 587, 993,
@@ -170,6 +170,19 @@ def fit_concurrency(wanted: int) -> int:
     return max(1, min(wanted, soft - FD_RESERVE))
 
 
+def clean_banner(data: bytes) -> str:
+    """Return the first line of a banner as printable ASCII, at most 120 characters.
+
+    The scanned host controls these bytes. Printed as they are, terminal escape
+    sequences could hide or forge results, and characters the output encoding
+    lacks would abort the scan. Anything else is shown as \\xNN.
+    """
+    lines = data.strip().splitlines()
+    if not lines:
+        return ""
+    return "".join(chr(b) if 0x20 <= b < 0x7F else f"\\x{b:02x}" for b in lines[0])[:120]
+
+
 async def probe(ip: str, port: int, timeout: float, grab: bool) -> dict | None:
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
@@ -183,8 +196,8 @@ async def probe(ip: str, port: int, timeout: float, grab: bool) -> dict | None:
                 writer.write(PROBES[service])
                 await writer.drain()
             data = await asyncio.wait_for(reader.read(256), timeout)
-            banner = data.decode("utf-8", "replace").strip().splitlines()[0][:120] if data else ""
-        except (OSError, asyncio.TimeoutError, IndexError):
+            banner = clean_banner(data)
+        except (OSError, asyncio.TimeoutError):
             pass
     writer.close()
     try:

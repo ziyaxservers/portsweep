@@ -9,6 +9,8 @@ Fast asyncio TCP port scanner with banner grabbing.
 - keeps within the open file limit, so ports are not missed on systems with a
   low `ulimit -n`
 - service hints + banner grabbing (HTTP/Redis probes)
+- banners are reduced to printable ASCII (other bytes shown as `\xNN`), so a
+  scanned host cannot send escape sequences to your terminal
 - CIDR expansion with de-duplication and `--exclude` ranges
 - `--exclude` also applies to hostnames that resolve to an excluded address
 - IPv4 and IPv6 targets (hostnames with both are scanned over IPv4)

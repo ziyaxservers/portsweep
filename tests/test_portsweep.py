@@ -183,6 +183,35 @@ def test_main_finds_open_port_on_loopback(family, addr, label, capsys):
     assert f"{label}:{port}" in out and "1 open" in out
 
 
+# --- banners ---------------------------------------------------------------
+
+@pytest.mark.parametrize("data,expected", [
+    (b"", ""),
+    (b"\r\n \r\n", ""),
+    (b"SSH-2.0-OpenSSH_9.6\r\nmore\r\n", "SSH-2.0-OpenSSH_9.6"),
+    (b"\r\n220 ready\r\n", "220 ready"),
+    (b"a\x1b[2Kb\x07", r"a\x1b[2Kb\x07"),        # terminal escape, bell
+    (b"a\x9b2Kb\x7f", r"a\x9b2Kb\x7f"),          # 8-bit CSI, DEL
+    ("a\u202eb".encode(), r"a\xe2\x80\xaeb"),    # right-to-left override
+    (b"x" * 200, "x" * 120),
+    (b"\x00" * 200, r"\x00" * 30),               # limit applies once escaped
+])
+def test_clean_banner(data, expected):
+    assert ps.clean_banner(data) == expected
+
+
+def test_probe_escapes_banner_from_hostile_server():
+    async def run():
+        async def greet(reader, writer):
+            writer.write(b"SSH-2.0-x\x1b[1A\x1b[2K\xff\r\n")
+            await writer.drain()
+            writer.close()
+        srv = await asyncio.start_server(greet, "127.0.0.1", 0)
+        async with srv:
+            return await ps.probe("127.0.0.1", srv.sockets[0].getsockname()[1], 2, True)
+    assert asyncio.run(run())["banner"] == r"SSH-2.0-x\x1b[1A\x1b[2K\xff"
+
+
 # --- scanning many hosts ---------------------------------------------------
 
 def test_hosts_share_one_concurrency_cap(monkeypatch, tmp_path):
