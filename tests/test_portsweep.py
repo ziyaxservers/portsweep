@@ -1,6 +1,7 @@
 import asyncio
 import json
 import csv
+import signal
 import socket
 
 import pytest
@@ -103,6 +104,43 @@ def test_write_output_csv(tmp_path):
 def test_write_output_rejects_unknown_extension(tmp_path):
     with pytest.raises(ValueError):
         ps.write_output(_sample(), str(tmp_path / "out.txt"))
+
+
+@pytest.mark.parametrize("name", ["out.txt", "missing-dir/out.json"])
+def test_main_rejects_unwritable_output_before_scanning(monkeypatch, tmp_path, name):
+    async def no_scan(*a, **k):
+        raise AssertionError("scanned before checking the output file")
+    monkeypatch.setattr(ps, "scan_hosts", no_scan)
+    with pytest.raises(SystemExit) as e:
+        ps.main(["10.0.0.1", "-p", "80", "-o", str(tmp_path / name)])
+    assert e.value.code == 2
+
+
+def test_check_output_keeps_existing_contents(tmp_path):
+    p = tmp_path / "out.json"
+    p.write_text("[]", encoding="utf-8")
+    ps.check_output(str(p))
+    assert p.read_text(encoding="utf-8") == "[]"
+
+
+def test_ctrl_c_saves_partial_results(monkeypatch, capsys, tmp_path):
+    async def fake_probe(ip, port, timeout, grab):
+        if (ip, port) == ("10.0.0.2", 3):
+            signal.raise_signal(signal.SIGINT)
+        await asyncio.sleep(0)
+        return {"port": port, "service": "x", "banner": ""}
+    monkeypatch.setattr(ps, "probe", fake_probe)
+
+    out = tmp_path / "out.json"
+    argv = ["10.0.0.1", "10.0.0.2", "10.0.0.3", "-p", "1-3", "-c", "1", "-o", str(out)]
+    assert ps.main(argv) == 130
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert [(r["ip"], r["complete"], [p["port"] for p in r["open_ports"]]) for r in data] == [
+        ("10.0.0.1", True, [1, 2, 3]),
+        ("10.0.0.2", False, [1, 2]),
+        ("10.0.0.3", False, []),
+    ]
+    assert "1 of 3 host(s) fully scanned" in capsys.readouterr().err
 
 
 # --- nmap_hint -------------------------------------------------------------

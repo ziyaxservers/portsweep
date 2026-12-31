@@ -20,7 +20,7 @@ try:
 except ImportError:  # not available on Windows
     resource = None
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 
 TOP_PORTS = [
     21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 465, 587, 993,
@@ -55,6 +55,7 @@ class HostResult:
     ip: str
     open_ports: list[dict] = field(default_factory=list)
     elapsed: float = 0.0
+    complete: bool = False  # every requested port was probed
 
 
 def parse_ports(spec: str) -> list[int]:
@@ -232,10 +233,22 @@ async def scan_hosts(results: list[HostResult], ports: list[int], args, on_done)
             if not remaining[id(r)]:
                 r.open_ports.sort(key=lambda h: h["port"])
                 r.elapsed = round(time.perf_counter() - started[id(r)], 2)
+                r.complete = True
                 on_done(r)
 
     workers = min(args.concurrency, len(results) * len(ports))
     await asyncio.gather(*(worker() for _ in range(workers)))
+
+
+def check_output(path: str) -> None:
+    """Raise ValueError or OSError if results could not be written to `path`.
+
+    Called before scanning, so a typo does not cost the results of a long scan.
+    """
+    if not path.endswith((".json", ".csv")):
+        raise ValueError("output file must end in .json or .csv")
+    with open(path, "a", encoding="utf-8"):  # append: keeps existing contents
+        pass
 
 
 def write_output(results: list[HostResult], path: str) -> None:
@@ -296,6 +309,11 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(str(e))
     if not ports:
         ap.error("no ports given")
+    if args.output:
+        try:
+            check_output(args.output)
+        except (OSError, ValueError) as e:
+            ap.error(f"cannot write results: {e}")
 
     usable = fit_concurrency(args.concurrency)
     if usable < args.concurrency:
@@ -321,11 +339,20 @@ def main(argv: list[str] | None = None) -> int:
         else:
             # Scan the address that was checked; resolving again could differ.
             results.append(HostResult(host, ip))
-    asyncio.run(scan_hosts([r for r in results if r.ip], ports, args, report))
+    scannable = [r for r in results if r.ip]
+    interrupted = False
+    try:
+        asyncio.run(scan_hosts(scannable, ports, args, report))
+    except KeyboardInterrupt:
+        interrupted = True
+        for r in scannable:
+            r.open_ports.sort(key=lambda h: h["port"])
+        done = sum(r.complete for r in scannable)
+        print(f"[!] interrupted: {done} of {len(scannable)} host(s) fully scanned", file=sys.stderr)
     if args.output:
         write_output(results, args.output)
-        print(f"[*] results written to {args.output}")
-    return 0
+        print(f"[*] {'partial ' if interrupted else ''}results written to {args.output}")
+    return 130 if interrupted else 0
 
 
 if __name__ == "__main__":

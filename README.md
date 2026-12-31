@@ -15,6 +15,8 @@ Fast asyncio TCP port scanner with banner grabbing.
 - `--exclude` also applies to hostnames that resolve to an excluded address
 - IPv4 and IPv6 targets (hostnames with both are scanned over IPv4)
 - targets from a file (`-iL`), JSON/CSV output, nmap follow-up command
+- the output file is checked before scanning, and Ctrl-C still writes what was
+  found so far (in JSON, `"complete": false` marks hosts not fully scanned)
 
 ## Usage
 
