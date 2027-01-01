@@ -8,9 +8,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import functools
 import ipaddress
 import json
 import socket
+import ssl
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -20,7 +22,7 @@ try:
 except ImportError:  # not available on Windows
     resource = None
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 TOP_PORTS = [
     21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 465, 587, 993,
@@ -42,7 +44,11 @@ SERVICE_HINTS = {
 
 # Services that stay silent until spoken to: send a nudge to get a banner.
 PROBES = {"http": b"HEAD / HTTP/1.0\r\n\r\n", "http-alt": b"HEAD / HTTP/1.0\r\n\r\n",
-          "http-proxy": b"HEAD / HTTP/1.0\r\n\r\n", "redis": b"PING\r\n"}
+          "http-proxy": b"HEAD / HTTP/1.0\r\n\r\n", "redis": b"PING\r\n",
+          "https": b"HEAD / HTTP/1.0\r\n\r\n", "https-alt": b"HEAD / HTTP/1.0\r\n\r\n"}
+
+# Services that say nothing useful until a TLS handshake is done.
+TLS_SERVICES = {"https", "https-alt", "smtps", "imaps", "pop3s"}
 
 
 # File descriptors kept free for stdio, the event loop, output files, etc.
@@ -184,28 +190,94 @@ def clean_banner(data: bytes) -> str:
     return "".join(chr(b) if 0x20 <= b < 0x7F else f"\\x{b:02x}" for b in lines[0])[:120]
 
 
-async def probe(ip: str, port: int, timeout: float, grab: bool) -> dict | None:
+@functools.lru_cache(maxsize=None)
+def tls_context() -> ssl.SSLContext:
+    """Return a context that connects to as many servers as possible.
+
+    Certificates are not checked and old protocols and ciphers are allowed: the
+    aim is to identify the service, and no secrets are sent.
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
+        ctx.set_ciphers("ALL:@SECLEVEL=0")
+    except ssl.SSLError:
+        pass  # not OpenSSL; keep the default ciphers
+    return ctx
+
+
+def sni_name(host: str) -> str:
+    """Return the name to send in the TLS handshake, or "" for IP addresses."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return host.rstrip(".")
+    return ""
+
+
+async def read_banner(reader, writer, service: str, timeout: float) -> str:
+    try:
+        if service in PROBES:
+            writer.write(PROBES[service])
+            await writer.drain()
+        return clean_banner(await asyncio.wait_for(reader.read(256), timeout))
     except (OSError, asyncio.TimeoutError):
-        return None
-    service = SERVICE_HINTS.get(port, "unknown")
-    banner = ""
-    if grab:
-        try:
-            if service in PROBES:
-                writer.write(PROBES[service])
-                await writer.drain()
-            data = await asyncio.wait_for(reader.read(256), timeout)
-            banner = clean_banner(data)
-        except (OSError, asyncio.TimeoutError):
-            pass
+        return ""
+
+
+async def close(writer) -> None:
     writer.close()
     try:
         await writer.wait_closed()
     except OSError:
         pass
-    return {"port": port, "service": service, "banner": banner}
+
+
+async def read_tls_banner(ip: str, port: int, service: str, timeout: float,
+                          host: str) -> str | None:
+    """Return the banner sent over TLS, or None if the port does not speak TLS."""
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(ip, port, ssl=tls_context(),
+                                    server_hostname=sni_name(host)), timeout)
+    except asyncio.TimeoutError:  # before OSError, which includes it on 3.11+
+        return ""
+    except (OSError, ValueError):  # ValueError: name not usable for SNI
+        return None
+    try:
+        return await read_banner(reader, writer, service, timeout)
+    finally:
+        # A clean TLS shutdown waits for the peer, up to 30 seconds.
+        writer.transport.abort()
+
+
+async def probe(ip: str, port: int, timeout: float, grab: bool,
+                host: str = "") -> dict | None:
+    """Return details of an open port, or None. `host` is the name to use for TLS."""
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
+    except (OSError, asyncio.TimeoutError):
+        return None
+    service = SERVICE_HINTS.get(port, "unknown")
+    hit = {"port": port, "service": service, "banner": ""}
+    if grab and service in TLS_SERVICES:
+        # Close first, so a worker never holds more than one connection.
+        await close(writer)
+        banner = await read_tls_banner(ip, port, service, timeout, host or ip)
+        if banner is not None:
+            hit["banner"] = banner
+            return hit
+        # Not TLS after all (e.g. plain HTTP on 8443): try again in the clear.
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
+        except (OSError, asyncio.TimeoutError):
+            return hit
+    if grab:
+        hit["banner"] = await read_banner(reader, writer, service, timeout)
+    await close(writer)
+    return hit
 
 
 async def scan_hosts(results: list[HostResult], ports: list[int], args, on_done) -> None:
@@ -222,7 +294,7 @@ async def scan_hosts(results: list[HostResult], ports: list[int], args, on_done)
     async def worker() -> None:
         for r, port in jobs:
             started.setdefault(id(r), time.perf_counter())
-            hit = await probe(r.ip, port, args.timeout, not args.no_banner)
+            hit = await probe(r.ip, port, args.timeout, not args.no_banner, r.host)
             if hit:
                 r.open_ports.append(hit)
                 if not args.quiet:

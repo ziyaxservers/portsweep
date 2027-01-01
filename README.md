@@ -9,6 +9,9 @@ Fast asyncio TCP port scanner with banner grabbing.
 - keeps within the open file limit, so ports are not missed on systems with a
   low `ulimit -n`
 - service hints + banner grabbing (HTTP/Redis probes)
+- banners over TLS for HTTPS, SMTPS, IMAPS and POP3S ports, with SNI for hostname
+  targets; certificates are not verified. This opens a second connection to the
+  port (a third if it turns out not to speak TLS); `--no-banner` avoids that
 - banners are reduced to printable ASCII (other bytes shown as `\xNN`), so a
   scanned host cannot send escape sequences to your terminal
 - CIDR expansion with de-duplication and `--exclude` ranges

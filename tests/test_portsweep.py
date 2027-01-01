@@ -1,8 +1,12 @@
 import asyncio
 import json
 import csv
+import shutil
 import signal
 import socket
+import ssl
+import subprocess
+import time
 
 import pytest
 
@@ -124,7 +128,7 @@ def test_check_output_keeps_existing_contents(tmp_path):
 
 
 def test_ctrl_c_saves_partial_results(monkeypatch, capsys, tmp_path):
-    async def fake_probe(ip, port, timeout, grab):
+    async def fake_probe(ip, port, timeout, grab, host=""):
         if (ip, port) == ("10.0.0.2", 3):
             signal.raise_signal(signal.SIGINT)
         await asyncio.sleep(0)
@@ -255,7 +259,7 @@ def test_probe_escapes_banner_from_hostile_server():
 def test_hosts_share_one_concurrency_cap(monkeypatch, tmp_path):
     active, peak, scanned = set(), [], []
 
-    async def fake_probe(ip, port, timeout, grab):
+    async def fake_probe(ip, port, timeout, grab, host=""):
         active.add((ip, port))
         peak.append((len(active), len({a[0] for a in active})))
         # Later hosts answer sooner, so they finish out of order.
@@ -319,3 +323,100 @@ def test_fit_concurrency(monkeypatch, res, expected, soft_after):
 def test_fit_concurrency_without_resource_module(monkeypatch):
     monkeypatch.setattr(ps, "resource", None)
     assert ps.fit_concurrency(500) == 500
+
+
+# --- TLS banners -----------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def server_tls(tmp_path_factory):
+    if not shutil.which("openssl"):
+        pytest.skip("needs the openssl command to make a certificate")
+    d = tmp_path_factory.mktemp("tls")
+    cert, key = str(d / "cert.pem"), str(d / "key.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                    "-subj", "/CN=self-signed.test", "-keyout", key, "-out", cert],
+                   check=True, capture_output=True)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    return ctx
+
+
+def _probe_server(monkeypatch, handler, service, tls=None, host="", timeout=2.0):
+    """Probe a local server whose port is hinted as `service`."""
+    async def run():
+        server = await asyncio.start_server(handler, "127.0.0.1", 0, ssl=tls)
+        port = server.sockets[0].getsockname()[1]
+        monkeypatch.setitem(ps.SERVICE_HINTS, port, service)
+        try:
+            return await ps.probe("127.0.0.1", port, timeout, True, host)
+        finally:
+            server.close()
+    return asyncio.run(run())
+
+
+async def _http(reader, writer):
+    line = await reader.readline()
+    if line.startswith(b"HEAD "):
+        writer.write(b"HTTP/1.0 200 OK\r\nServer: x\r\n\r\n")
+    elif line:
+        writer.write(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+    writer.close()
+
+
+async def _imap(reader, writer):
+    writer.write(b"* OK IMAP ready\r\n")
+    try:
+        await reader.read()  # stay open until the client leaves
+    except OSError:
+        pass
+    writer.close()
+
+
+@pytest.mark.parametrize("handler, service, banner", [
+    (_http, "https", "HTTP/1.0 200 OK"),
+    (_imap, "imaps", "* OK IMAP ready"),
+])
+def test_probe_reads_banner_over_tls(monkeypatch, server_tls, handler, service, banner):
+    start = time.perf_counter()
+    hit = _probe_server(monkeypatch, handler, service, server_tls)
+    assert hit["banner"] == banner
+    assert time.perf_counter() - start < 2  # does not wait for a TLS shutdown
+
+
+@pytest.mark.parametrize("host, expected", [
+    ("www.example.com", "www.example.com"), ("127.0.0.1", None), ("", None),
+])
+def test_probe_sends_sni_for_hostnames_only(monkeypatch, server_tls, host, expected):
+    names = []
+    monkeypatch.setattr(server_tls, "sni_callback", lambda sock, name, ctx: names.append(name))
+    _probe_server(monkeypatch, _http, "https", server_tls, host)
+    assert names == [expected]
+
+
+@pytest.mark.parametrize("handler, service, banner", [
+    (_http, "https-alt", "HTTP/1.0 200 OK"),
+    (_imap, "imaps", "* OK IMAP ready"),
+])
+def test_probe_falls_back_to_plaintext_on_tls_port(monkeypatch, handler, service, banner):
+    assert _probe_server(monkeypatch, handler, service)["banner"] == banner
+
+
+def test_probe_reports_open_port_when_tls_handshake_hangs(monkeypatch):
+    async def silent(reader, writer):
+        await reader.read()
+        writer.close()
+
+    hit = _probe_server(monkeypatch, silent, "https", timeout=0.2)
+    assert hit["service"] == "https" and hit["banner"] == ""
+
+
+def test_scan_passes_hostname_to_probe(monkeypatch):
+    seen = []
+
+    async def fake_probe(ip, port, timeout, grab, host=""):
+        seen.append((ip, host))
+
+    monkeypatch.setattr(ps, "probe", fake_probe)
+    monkeypatch.setattr(ps, "resolve_host", lambda host: "192.0.2.1")
+    ps.main(["www.example.com", "-p", "443", "-q"])
+    assert seen == [("192.0.2.1", "www.example.com")]
