@@ -14,6 +14,9 @@ Fast asyncio TCP port scanner with banner grabbing.
   port (a third if it turns out not to speak TLS); `--no-banner` avoids that
 - banners are reduced to printable ASCII (other bytes shown as `\xNN`), so a
   scanned host cannot send escape sequences to your terminal
+- closed ports (connection refused) are counted separately from filtered ones (no
+  answer), so a firewalled or absent host does not look like one with nothing
+  listening; `--retries N` tries unanswered ports again, for lossy links
 - CIDR expansion with de-duplication and `--exclude` ranges
 - `--exclude` also applies to hostnames that resolve to an excluded address
 - IPv4 and IPv6 targets (hostnames with both are scanned over IPv4)
@@ -30,9 +33,14 @@ Fast asyncio TCP port scanner with banner grabbing.
     python portsweep.py 10.0.0.0/24 --exclude 10.0.0.1 --exclude 10.0.0.128/25
     python portsweep.py -iL targets.txt -p top
     python portsweep.py 2001:db8::10 -p 22,443
+    python portsweep.py 10.0.0.5 -p 1-1000 --retries 2 --timeout 2
 ```
 
 Run `python portsweep.py -h` for all options.
+
+If many ports are filtered, a longer `--timeout` may help: slow answers count as
+filtered too. On Windows, refused connections can take about two seconds to be
+reported, so closed ports show as filtered with the default timeout.
 
 ## Requirements
 

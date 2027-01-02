@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import json
 import csv
 import shutil
@@ -420,3 +421,79 @@ def test_scan_passes_hostname_to_probe(monkeypatch):
     monkeypatch.setattr(ps, "resolve_host", lambda host: "192.0.2.1")
     ps.main(["www.example.com", "-p", "443", "-q"])
     assert seen == [("192.0.2.1", "www.example.com")]
+
+
+# --- closed and filtered ports ---------------------------------------------
+
+def _fake_connect(monkeypatch, outcomes):
+    """Make each connection attempt raise the next outcome; "hang" never answers."""
+    attempts = []
+
+    async def connect(ip, port, **kwargs):
+        outcome = outcomes[min(len(attempts), len(outcomes) - 1)]
+        attempts.append(port)
+        if outcome == "hang":
+            await asyncio.sleep(60)
+        raise outcome
+
+    monkeypatch.setattr(ps.asyncio, "open_connection", connect)
+    return attempts
+
+
+@pytest.mark.parametrize("outcome, closed, filtered", [
+    (ConnectionRefusedError(), 1, 0),
+    (ConnectionResetError(), 1, 0),
+    (OSError(errno.EHOSTUNREACH, "no route to host"), 0, 1),
+    ("hang", 0, 1),
+])
+def test_closed_and_filtered_are_counted_apart(monkeypatch, capsys, tmp_path,
+                                               outcome, closed, filtered):
+    _fake_connect(monkeypatch, [outcome])
+    out = tmp_path / "r.json"
+    assert ps.main(["127.0.0.1", "-p", "81", "-t", "0.05", "-o", str(out)]) == 0
+    assert f"0 open, {closed} closed, {filtered} filtered" in capsys.readouterr().out
+    host = json.loads(out.read_text())[0]
+    assert (host["closed"], host["filtered"], host["complete"]) == (closed, filtered, True)
+
+
+def test_real_refused_port_is_closed(capsys):
+    with socket.socket() as s:  # bound but not listening, so connections are refused
+        s.bind(("127.0.0.1", 0))
+        assert ps.main(["127.0.0.1", "-p", str(s.getsockname()[1]), "-t", "5"]) == 0
+    assert "0 open, 1 closed, 0 filtered" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("outcomes, retries, attempts, summary", [
+    (["hang"], 0, 1, "0 closed, 1 filtered"),
+    (["hang"], 2, 3, "0 closed, 1 filtered"),
+    (["hang", ConnectionRefusedError()], 2, 2, "1 closed, 0 filtered"),
+    ([ConnectionRefusedError()], 2, 1, "1 closed, 0 filtered"),
+])
+def test_only_unanswered_ports_are_retried(monkeypatch, capsys, outcomes, retries,
+                                           attempts, summary):
+    seen = _fake_connect(monkeypatch, outcomes)
+    ps.main(["127.0.0.1", "-p", "81", "-t", "0.05", "--retries", str(retries)])
+    assert len(seen) == attempts
+    assert summary in capsys.readouterr().out
+
+
+def test_retry_finds_open_port_after_lost_first_attempt(monkeypatch, capsys):
+    real_connect = asyncio.open_connection
+    attempts = []
+
+    async def flaky(ip, port, **kwargs):
+        attempts.append(port)
+        if len(attempts) == 1:
+            await asyncio.sleep(60)
+        return await real_connect(ip, port, **kwargs)
+
+    monkeypatch.setattr(ps.asyncio, "open_connection", flaky)
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        ps.main(["127.0.0.1", "-p", str(s.getsockname()[1]), "-t", "0.3",
+                 "--no-banner", "--retries", "1"])
+    assert "1 open, 0 closed, 0 filtered" in capsys.readouterr().out
+
+
+def test_main_rejects_negative_retries():
+    with pytest.raises(SystemExit):
+        ps.main(["127.0.0.1", "--retries", "-1"])

@@ -22,7 +22,7 @@ try:
 except ImportError:  # not available on Windows
     resource = None
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 TOP_PORTS = [
     21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 465, 587, 993,
@@ -62,6 +62,12 @@ class HostResult:
     open_ports: list[dict] = field(default_factory=list)
     elapsed: float = 0.0
     complete: bool = False  # every requested port was probed
+    closed: int = 0  # ports that refused the connection
+    filtered: int = 0  # ports that gave no answer, or an unreachable error
+
+
+class NoAnswer(Exception):
+    """Neither accepted nor refused: a firewall, packet loss, or a slow or absent host."""
 
 
 def parse_ports(spec: str) -> list[int]:
@@ -255,11 +261,17 @@ async def read_tls_banner(ip: str, port: int, service: str, timeout: float,
 
 async def probe(ip: str, port: int, timeout: float, grab: bool,
                 host: str = "") -> dict | None:
-    """Return details of an open port, or None. `host` is the name to use for TLS."""
+    """Return details of an open port, or None if it is closed.
+
+    Raises NoAnswer if the port could not be shown to be either. `host` is the
+    name to use for TLS.
+    """
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
-    except (OSError, asyncio.TimeoutError):
+    except (ConnectionRefusedError, ConnectionResetError):
         return None
+    except (OSError, asyncio.TimeoutError) as e:
+        raise NoAnswer from e
     service = SERVICE_HINTS.get(port, "unknown")
     hit = {"port": port, "service": service, "banner": ""}
     if grab and service in TLS_SERVICES:
@@ -280,6 +292,16 @@ async def probe(ip: str, port: int, timeout: float, grab: bool,
     return hit
 
 
+async def probe_with_retries(r: HostResult, port: int, args) -> dict | None:
+    """Probe a port, trying again up to args.retries times while it gives no answer."""
+    for attempt in range(args.retries + 1):
+        try:
+            return await probe(r.ip, port, args.timeout, not args.no_banner, r.host)
+        except NoAnswer:
+            if attempt == args.retries:
+                raise
+
+
 async def scan_hosts(results: list[HostResult], ports: list[int], args, on_done) -> None:
     """Scan every host, sharing args.concurrency connections between them.
 
@@ -294,7 +316,13 @@ async def scan_hosts(results: list[HostResult], ports: list[int], args, on_done)
     async def worker() -> None:
         for r, port in jobs:
             started.setdefault(id(r), time.perf_counter())
-            hit = await probe(r.ip, port, args.timeout, not args.no_banner, r.host)
+            try:
+                hit = await probe_with_retries(r, port, args)
+            except NoAnswer:
+                hit = None
+                r.filtered += 1
+            else:
+                r.closed += hit is None
             if hit:
                 r.open_ports.append(hit)
                 if not args.quiet:
@@ -353,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-p", "--ports", default="top", help="'top', 'all', or list like 22,80,8000-8100 (default: top)")
     ap.add_argument("-c", "--concurrency", type=int, default=500, help="simultaneous connections across all hosts (default 500)")
     ap.add_argument("-t", "--timeout", type=float, default=0.8, help="connect timeout in seconds (default 0.8)")
+    ap.add_argument("-r", "--retries", type=int, default=0, metavar="N",
+                    help="try ports that give no answer up to N more times (default 0)")
     ap.add_argument("-o", "--output", help="write results to .json or .csv")
     ap.add_argument("--no-banner", action="store_true", help="skip banner grabbing")
     ap.add_argument("--nmap", action="store_true", help="print a suggested nmap follow-up command")
@@ -363,6 +393,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.concurrency < 1:
         ap.error("--concurrency must be at least 1")
+    if args.retries < 0:
+        ap.error("--retries cannot be negative")
 
     targets = list(args.targets)
     if args.targets_file:
@@ -394,7 +426,8 @@ def main(argv: list[str] | None = None) -> int:
         args.concurrency = usable
 
     def report(r: HostResult) -> None:
-        print(f"[+] {r.host} ({r.ip or '?'}): {len(r.open_ports)} open in {r.elapsed}s")
+        print(f"[+] {r.host} ({r.ip or '?'}): {len(r.open_ports)} open, "
+              f"{r.closed} closed, {r.filtered} filtered in {r.elapsed}s")
         if args.nmap and r.open_ports:
             print(f"    {nmap_hint(r)}")
 
